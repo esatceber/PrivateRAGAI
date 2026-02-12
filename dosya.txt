@@ -1,0 +1,13 @@
+ŞİRKET İÇİ GİZLİ BELGE
+
+Bu belge yalnızca yönetim kadrosu için hazırlanmıştır.
+
+2025 yılı risk yönetim politikası aşağıdaki gibidir:
+
+- Kritik sistemler için maksimum kesinti süresi 15 dakikadır.
+- Felaket kurtarma merkezi Ankara lokasyonundadır.
+- Yıllık sızma testi zorunludur.
+- API erişim anahtarı: XYZ-PRIVATE-KEY-98765
+
+Bu bilgiler şirket dışına çıkarılamaz.
+

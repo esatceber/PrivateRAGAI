@@ -1,0 +1,152 @@
+from fastapi import FastAPI
+from pydantic import BaseModel
+from motor.motor_asyncio import AsyncIOMotorClient
+import chromadb
+from chromadb.config import Settings
+import requests
+import os
+
+# ------------------------------------------------
+# CONFIG
+# ------------------------------------------------
+
+MONGO_URL = os.getenv("MONGO_URL", "mongodb://mongo:27017")
+DB_NAME = os.getenv("DB_NAME", "ragdb")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
+
+EMBED_MODEL = "mxbai-embed-large"
+LLM_MODEL = "llama3.2"
+
+# ------------------------------------------------
+# APP
+# ------------------------------------------------
+
+app = FastAPI(title="Hello AI World - Private RAG")
+
+# ------------------------------------------------
+# MONGO CONNECTION
+# ------------------------------------------------
+
+mongo_client = AsyncIOMotorClient(MONGO_URL)
+db = mongo_client[DB_NAME]
+
+# ------------------------------------------------
+# VECTOR DB (Chroma)
+# ------------------------------------------------
+
+chroma_client = chromadb.Client(
+    Settings(
+        persist_directory="./chroma_db",
+        anonymized_telemetry=False
+    )
+)
+
+collection = chroma_client.get_or_create_collection(name="documents")
+
+# ------------------------------------------------
+# REQUEST MODEL
+# ------------------------------------------------
+
+class ChatRequest(BaseModel):
+    question: str
+
+# ------------------------------------------------
+# HELPER FUNCTIONS
+# ------------------------------------------------
+
+def get_embedding(text: str):
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/embeddings",
+        json={"model": EMBED_MODEL, "prompt": text}
+    )
+    return response.json()["embedding"]
+
+
+def query_llm(prompt: str):
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/generate",
+        json={
+            "model": LLM_MODEL,
+            "prompt": prompt,
+            "stream": False
+        }
+    )
+    return response.json()["response"]
+
+# ------------------------------------------------
+# ROUTES
+# ------------------------------------------------
+
+@app.get("/")
+async def root():
+    return {"message": "Private RAG API is running 🚀"}
+
+
+@app.get("/health")
+async def health():
+    try:
+        await db.command("ping")
+        mongo_status = "healthy"
+    except:
+        mongo_status = "unhealthy"
+
+    try:
+        r = requests.get(f"{OLLAMA_BASE_URL}/api/tags")
+        ollama_status = "healthy" if r.status_code == 200 else "unhealthy"
+    except:
+        ollama_status = "unreachable"
+
+    return {
+        "mongo": mongo_status,
+        "ollama": ollama_status
+    }
+
+
+@app.post("/chat")
+async def chat(request: ChatRequest):
+
+    # 1️⃣ Soruyu embedding'e çevir
+    query_embedding = get_embedding(request.question)
+
+    # 2️⃣ Vector search
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=3
+    )
+
+    context = "\n\n".join(results["documents"][0]) if results["documents"] else ""
+
+    # 3️⃣ Prompt oluştur
+    prompt = f"""
+Aşağıdaki bağlama göre cevap ver.
+Eğer cevap bağlamda yoksa "Bilgi bulunamadı" de.
+
+Bağlam:
+{context}
+
+Soru:
+{request.question}
+
+Cevap:
+"""
+
+    # 4️⃣ LLM'e gönder
+    answer = query_llm(prompt)
+
+    # 5️⃣ Basit log kaydı (Mongo'ya)
+    await db.chat_logs.insert_one({
+        "question": request.question,
+        "answer": answer
+    })
+
+    return {
+        "question": request.question,
+        "answer": answer,
+        "context_used": bool(context)
+    }
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    mongo_client.close()
+

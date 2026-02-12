@@ -1,0 +1,562 @@
+from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field, ConfigDict
+from typing import List, Optional
+import uuid
+from datetime import datetime, timezone
+import requests
+import chromadb
+from chromadb.config import Settings
+import PyPDF2
+import docx
+import io
+import json
+import re
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Ollama configuration
+OLLAMA_BASE_URL = os.environ.get('OLLAMA_BASE_URL', 'http://localhost:11434')
+OLLAMA_EMBED_MODEL = os.environ.get('OLLAMA_EMBED_MODEL', 'mxbai-embed-large')
+OLLAMA_LLM_MODEL = os.environ.get('OLLAMA_LLM_MODEL', 'llama3.2')
+
+# ChromaDB setup
+chroma_client = chromadb.Client(Settings(
+    persist_directory="./chroma_db",
+    anonymized_telemetry=False
+))
+
+# Create or get collection
+try:
+    collection = chroma_client.get_collection(name="documents")
+except:
+    collection = chroma_client.create_collection(name="documents")
+
+# Create the main app without a prefix
+app = FastAPI()
+
+# Create a router with the /api prefix
+api_router = APIRouter(prefix="/api")
+
+# Models
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    role: str  # 'user' or 'assistant'
+    content: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class ChatRequest(BaseModel):
+    message: str
+    chat_id: Optional[str] = None
+    department: Optional[str] = None
+    category: Optional[str] = None
+    use_history: bool = True
+
+class ChatResponse(BaseModel):
+    response: str
+    chat_id: str
+    sources: List[str] = []
+    confidence: Optional[str] = None
+
+class DocumentInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    filename: str
+    file_type: str
+    upload_date: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    chunk_count: int = 0
+    category: Optional[str] = None
+    department: Optional[str] = None
+    tags: List[str] = []
+
+# Helper Functions
+def extract_text_from_file(file_content: bytes, filename: str) -> str:
+    """Extract text from PDF, DOCX, or TXT files"""
+    try:
+        if filename.endswith('.pdf'):
+            pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_content))
+            text = ""
+            for page in pdf_reader.pages:
+                text += page.extract_text() + "\n"
+            return text
+        elif filename.endswith('.docx'):
+            doc = docx.Document(io.BytesIO(file_content))
+            text = "\n".join([paragraph.text for paragraph in doc.paragraphs])
+            return text
+        elif filename.endswith('.txt'):
+            return file_content.decode('utf-8')
+        else:
+            raise ValueError(f"Unsupported file type: {filename}")
+    except Exception as e:
+        logging.error(f"Error extracting text from {filename}: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Error processing file: {str(e)}")
+
+def chunk_text_smart(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+    """
+    Akıllı chunking - cümle sınırlarına saygılı
+    Paragraf ve cümle yapısını koruyarak böler
+    """
+    # Paragraf ve cümlelere böl
+    paragraphs = text.split('\n\n')
+    chunks = []
+    current_chunk = ""
+    
+    for para in paragraphs:
+        # Cümlelere böl (nokta, ünlem, soru işareti sonrası)
+        sentences = re.split(r'(?<=[.!?])\s+', para)
+        
+        for sentence in sentences:
+            # Cümle eklenince chunk size'ı aşıyor mu kontrol et
+            if len(current_chunk.split()) + len(sentence.split()) <= chunk_size:
+                current_chunk += " " + sentence
+            else:
+                # Mevcut chunk'ı kaydet
+                if current_chunk.strip():
+                    chunks.append(current_chunk.strip())
+                
+                # Overlap için önceki chunk'ın son kısmını al
+                words = current_chunk.split()
+                if len(words) > overlap:
+                    current_chunk = " ".join(words[-overlap:]) + " " + sentence
+                else:
+                    current_chunk = sentence
+    
+    # Son chunk'ı ekle
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
+    
+    return [chunk for chunk in chunks if len(chunk.split()) > 10]  # Çok kısa chunk'ları filtrele
+
+def get_embeddings(text: str) -> List[float]:
+    """Get embeddings from Ollama"""
+    try:
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/embeddings",
+            json={"model": OLLAMA_EMBED_MODEL, "prompt": text},
+            timeout=300
+        )
+        response.raise_for_status()
+        return response.json()["embedding"]
+    except Exception as e:
+        logging.error(f"Error getting embeddings: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Ollama embedding error: {str(e)}")
+
+def query_llm(prompt: str, context: str = "", chat_history: List[dict] = None) -> str:
+    """
+    Geliştirilmiş LLM query - şirket asistanı gibi davranır
+    System prompt ve chat history ile context-aware cevaplar üretir
+    """
+    try:
+        # System prompt - modele rolünü ve davranış kurallarını söyle
+        system_prompt = """Sen bir şirket içi AI asistanısın. Görevlerin:
+
+1. Verilen şirket dökümanlarından doğru ve kesin bilgi vermek
+2. Emin olmadığın konularda "Bu bilgi dökümanlarda bulunmuyor" demek
+3. Profesyonel, yardımsever ve samimi bir dil kullanmak
+4. Türkçe cevap vermek
+5. Mümkün olduğunda kaynak belirtmek
+6. Kısa ve net cevaplar vermek, gereksiz tekrar yapmamak
+
+ÖNEMLİ: Bağlamda (Context) cevap yoksa asla tahminde bulunma veya uydurma!"""
+
+        # Chat history varsa ekle (son 6 mesaj)
+        history_text = ""
+        if chat_history and len(chat_history) > 0:
+            history_text = "\n\nÖnceki Konuşma:\n"
+            recent_history = chat_history[-6:]  # Son 6 mesaj
+            for msg in recent_history:
+                role_tr = "Kullanıcı" if msg['role'] == 'user' else "Asistan"
+                history_text += f"{role_tr}: {msg['content']}\n"
+        
+        # Context kontrolü
+        context_section = ""
+        if context and context.strip():
+            context_section = f"\n\nBağlam (Şirket Dökümanlarından):\n{context}\n"
+        
+        # Full prompt oluştur
+        full_prompt = f"""{system_prompt}
+{context_section}
+{history_text}
+
+Kullanıcı Sorusu: {prompt}
+
+Cevap (Türkçe, kısa ve net):"""
+
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={
+                "model": OLLAMA_LLM_MODEL,
+                "prompt": full_prompt,
+                "stream": False,
+                "options": {
+                    "temperature": 0.3,  # Daha deterministik
+                    "top_p": 0.9,
+                    "top_k": 40,
+                    "num_predict": 512  # Maksimum cevap uzunluğu
+                }
+            },
+            timeout=600
+        )
+        response.raise_for_status()
+        return response.json()["response"]
+    except Exception as e:
+        logging.error(f"Error querying LLM: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Ollama LLM error: {str(e)}")
+
+# API Routes
+@api_router.get("/")
+async def root():
+    return {
+        "message": "RAG Chatbot API is running",
+        "version": "2.0",
+        "features": ["smart_chunking", "metadata_filtering", "chat_history", "improved_prompting"]
+    }
+
+@api_router.post("/upload")
+async def upload_document(
+    file: UploadFile = File(...),
+    category: Optional[str] = Query(None, description="Döküman kategorisi (örn: İK, Muhasebe, IT)"),
+    department: Optional[str] = Query(None, description="İlgili departman"),
+    tags: Optional[str] = Query(None, description="Etiketler (virgülle ayrılmış)")
+):
+    """
+    Döküman yükle ve işle
+    - Akıllı chunking ile metni parçalara böler
+    - Metadata ekler (kategori, departman, etiketler)
+    - Vektör embeddings oluşturur ve ChromaDB'ye kaydeder
+    """
+    try:
+        # Read file content
+        content = await file.read()
+        
+        # Extract text
+        text = extract_text_from_file(content, file.filename)
+        
+        if not text.strip():
+            raise HTTPException(status_code=400, detail="Dosyadan metin çıkarılamadı")
+        
+        # Chunk text (akıllı chunking)
+        chunks = chunk_text_smart(text, chunk_size=1000, overlap=200)
+        
+        if not chunks:
+            raise HTTPException(status_code=400, detail="Metin parçalara bölünemedi")
+        
+        # Etiketleri listeye çevir
+        tag_list = [t.strip() for t in tags.split(',')] if tags else []
+        
+        # Generate embeddings and store in ChromaDB
+        doc_id = str(uuid.uuid4())
+        for i, chunk in enumerate(chunks):
+            embedding = get_embeddings(chunk)
+            collection.add(
+                embeddings=[embedding],
+                documents=[chunk],
+                ids=[f"{doc_id}_chunk_{i}"],
+                metadatas=[{
+                    "doc_id": doc_id,
+                    "filename": file.filename,
+                    "chunk_index": i,
+                    "total_chunks": len(chunks),
+                    "category": category or "genel",
+                    "department": department or "genel",
+                    "tags": json.dumps(tag_list),
+                    "upload_date": datetime.now(timezone.utc).isoformat()
+                }]
+            )
+        
+        # Save document info to MongoDB
+        doc_info = DocumentInfo(
+            id=doc_id,
+            filename=file.filename,
+            file_type=file.filename.split('.')[-1],
+            chunk_count=len(chunks),
+            category=category,
+            department=department,
+            tags=tag_list
+        )
+        
+        doc_dict = doc_info.model_dump()
+        doc_dict['upload_date'] = doc_dict['upload_date'].isoformat()
+        await db.documents.insert_one(doc_dict)
+        
+        return {
+            "message": "Dosya başarıyla yüklendi ve işlendi",
+            "document_id": doc_id,
+            "filename": file.filename,
+            "chunks": len(chunks),
+            "category": category,
+            "department": department,
+            "tags": tag_list
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"Upload error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Yükleme hatası: {str(e)}")
+
+@api_router.get("/documents", response_model=List[DocumentInfo])
+async def get_documents(
+    category: Optional[str] = None,
+    department: Optional[str] = None
+):
+    """
+    Yüklenmiş dökümanları listele
+    Opsiyonel olarak kategori ve departmana göre filtrele
+    """
+    filter_query = {}
+    if category:
+        filter_query['category'] = category
+    if department:
+        filter_query['department'] = department
+    
+    docs = await db.documents.find(filter_query, {"_id": 0}).to_list(1000)
+    
+    for doc in docs:
+        if isinstance(doc['upload_date'], str):
+            doc['upload_date'] = datetime.fromisoformat(doc['upload_date'])
+    
+    return docs
+
+@api_router.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
+    """
+    RAG sistemi ile sohbet et
+    - Metadata filtreleme desteği (department, category)
+    - Chat history desteği
+    - Kaynak takibi
+    - Güven skoru
+    """
+    try:
+        # Generate embedding for user query
+        query_embedding = get_embeddings(request.message)
+        
+        # Filtre oluştur
+        where_filter = None
+        if request.department and request.category:
+            where_filter = {
+                 "$and": [
+                    {"department": request.department},
+                    {"category": request.category}
+                    ]
+            }
+        elif request.department:
+            where_filter = {"$eq": request.department}
+        
+        elif request.category:
+            where_filter = {"$eq": request.category}
+        
+        # Search similar chunks in ChromaDB
+        results = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=5,  # 3'ten 5'e çıkardık
+            where=where_filter
+        )
+        
+        # Build context from retrieved chunks
+        context = ""
+        if results['documents'] and results['documents'][0]:
+            # Chunk'ları kaynak bazlı grupla
+            context_parts = []
+            for i, doc in enumerate(results['documents'][0]):
+                source = results['metadatas'][0][i]['filename'] if results['metadatas'][0] else "Bilinmeyen"
+                context_parts.append(f"[Kaynak: {source}]\n{doc}")
+            context = "\n\n---\n\n".join(context_parts)
+        
+        # Get sources
+        sources = []
+        if results['metadatas'] and results['metadatas'][0]:
+            sources = list(set([meta['filename'] for meta in results['metadatas'][0]]))
+        
+        # Güven skoru hesapla (basit bir yaklaşım)
+        confidence = "yüksek" if len(sources) > 0 and context else "düşük"
+        
+        # Chat history al (eğer isteniyorsa)
+        chat_history = []
+        if request.use_history and request.chat_id:
+            history_docs = await db.chat_history.find(
+                {"chat_id": request.chat_id}
+            ).sort("timestamp", 1).limit(6).to_list(6)
+            chat_history = [{"role": h["role"], "content": h["content"]} for h in history_docs]
+        
+        # Query LLM with context
+        response_text = query_llm(request.message, context, chat_history)
+        
+        # Save chat history
+        chat_id = request.chat_id or str(uuid.uuid4())
+        
+        # Save user message
+        user_msg = ChatMessage(role="user", content=request.message)
+        user_dict = user_msg.model_dump()
+        user_dict['timestamp'] = user_dict['timestamp'].isoformat()
+        user_dict['chat_id'] = chat_id
+        await db.chat_history.insert_one(user_dict)
+        
+        # Save assistant message
+        assistant_msg = ChatMessage(role="assistant", content=response_text)
+        assistant_dict = assistant_msg.model_dump()
+        assistant_dict['timestamp'] = assistant_dict['timestamp'].isoformat()
+        assistant_dict['chat_id'] = chat_id
+        assistant_dict['sources'] = sources
+        await db.chat_history.insert_one(assistant_dict)
+        
+        return ChatResponse(
+            response=response_text,
+            chat_id=chat_id,
+            sources=sources,
+            confidence=confidence
+        )
+    except Exception as e:
+        logging.error(f"Chat error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Sohbet hatası: {str(e)}")
+
+@api_router.get("/chat-history/{chat_id}")
+async def get_chat_history(chat_id: str):
+    """Belirli bir sohbetin geçmişini getir"""
+    messages = await db.chat_history.find(
+        {"chat_id": chat_id}, 
+        {"_id": 0}
+    ).sort("timestamp", 1).to_list(1000)
+    
+    for msg in messages:
+        if isinstance(msg['timestamp'], str):
+            msg['timestamp'] = datetime.fromisoformat(msg['timestamp'])
+    
+    return messages
+
+@api_router.get("/analytics")
+async def get_analytics():
+    """Sistem istatistikleri ve analitik bilgiler"""
+    try:
+        total_docs = await db.documents.count_documents({})
+        total_chats = await db.chat_history.count_documents({"role": "user"})
+        
+        # Kategori bazlı döküman sayısı
+        category_pipeline = [
+            {"$group": {"_id": "$category", "count": {"$sum": 1}}},
+            {"$sort": {"count": -1}}
+        ]
+        categories = await db.documents.aggregate(category_pipeline).to_list(100)
+        
+        # Departman bazlı döküman sayısı
+        dept_pipeline = [
+            {"$group": {"_id": "$department", "count": {"$sum": 1}}},
+            {"$sort": {"count": -1}}
+        ]
+        departments = await db.documents.aggregate(dept_pipeline).to_list(100)
+        
+        return {
+            "total_documents": total_docs,
+            "total_conversations": total_chats,
+            "collection_size": collection.count(),
+            "categories": categories,
+            "departments": departments
+        }
+    except Exception as e:
+        logging.error(f"Analytics error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.delete("/document/{doc_id}")
+async def delete_document(doc_id: str):
+    try:
+
+        # Önce dokümanı bul
+        doc = await db.documents.find_one({"id": doc_id})
+        if not doc:
+            raise HTTPException(status_code=404, detail="Döküman bulunamadı")
+
+        # ChromaDB’den sil
+        all_items = collection.get()
+        doc_chunk_ids = [
+            id for id in all_items["ids"]
+            if id.startswith(f"{doc_id}_chunk_")
+        ]
+
+        if doc_chunk_ids:
+            collection.delete(ids=doc_chunk_ids)
+
+        # MongoDB sil
+        await db.documents.delete_one({"id": doc_id})
+
+        return {
+            "message": "Döküman başarıyla silindi",
+            "document_id": doc_id,
+            "chunks_deleted": len(doc_chunk_ids)
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"Delete error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api_router.get("/health")
+async def health_check():
+    """Sistem sağlık kontrolü"""
+    try:
+        # Ollama kontrolü
+        response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=500)
+        ollama_status = "healthy" if response.status_code == 200 else "unhealthy"
+        
+        # Model kontrolü
+        models = response.json().get('models', [])
+        model_names = [m['name'] for m in models]
+        
+    except:
+        ollama_status = "unreachable"
+        model_names = []
+    
+    try:
+        # MongoDB kontrolü
+        await db.command("ping")
+        mongodb_status = "healthy"
+    except:
+        mongodb_status = "unhealthy"
+    
+    return {
+        "status": "healthy" if ollama_status == "healthy" and mongodb_status == "healthy" else "degraded",
+        "ollama": ollama_status,
+        "ollama_models": model_names,
+        "chromadb": "healthy",
+        "mongodb": mongodb_status,
+        "config": {
+            "embed_model": OLLAMA_EMBED_MODEL,
+            "llm_model": OLLAMA_LLM_MODEL
+        }
+    }
+
+# Include the router in the main app
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+    logger.info("MongoDB connection closed")

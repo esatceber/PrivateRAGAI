@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+motor
+pydantic
+requests
+chromadb
+PyPDF2
+python-docx
+pymongo
+python-multipart
+

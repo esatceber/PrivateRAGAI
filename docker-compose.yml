@@ -1,0 +1,47 @@
+version: '3.8'
+services:
+  api:
+    build: .
+    container_name: rag_api
+    ports:
+      - "8000:8000"
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+      DB_NAME: ragdb
+      OLLAMA_BASE_URL: http://ollama:11434
+      CORS_ORIGINS: "*"
+    depends_on:
+      - mongo
+      - ollama
+    volumes:
+      - ./chroma_db:/app/chroma_db
+
+  mongo:
+    image: mongo:6
+    container_name: rag_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    restart: unless-stopped
+    entrypoint: >
+      sh -c "
+      ollama serve &
+      sleep 4 &&
+      ollama pull llama3.2 &&
+      ollama pull mxbai-embed-large &&
+
+      wait
+      "
+
+volumes:
+  mongo_data:
+  ollama_data:
